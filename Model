@@ -1,0 +1,166 @@
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+# Загрузка данных
+train_df = pd.read_csv('/kaggle/input/titanic/train.csv')
+test_df = pd.read_csv('/kaggle/input/titanic/test.csv')
+
+# Функция предобработки данных
+def preprocess_data(df, is_test=False):
+    df = df.copy()
+    
+    # Заполнение пропущенных значений
+    df['Age'] = df['Age'].fillna(df['Age'].median())
+    df['Fare'] = df['Fare'].fillna(df['Fare'].median())
+    df['Embarked'] = df['Embarked'].fillna('S')
+    
+    # Удаление ненужных колонок
+    df = df.drop(['Name', 'Ticket', 'Cabin'], axis=1)
+    
+    # Сохранение PassengerId для тестовых данных
+    passenger_ids = None
+    if is_test:
+        passenger_ids = df['PassengerId']
+    
+    # Удаление PassengerId для всех данных
+    if 'PassengerId' in df.columns:
+        df = df.drop('PassengerId', axis=1)
+    
+    # Кодирование категориальных переменных
+    df = pd.get_dummies(df, columns=['Sex', 'Embarked'], drop_first=True)
+    
+    return (df, passenger_ids) if is_test else df
+
+# Предобработка данных
+train_df = preprocess_data(train_df)
+test_df, test_passenger_ids = preprocess_data(test_df, is_test=True)
+
+# Разделение на признаки и целевую переменную
+X = train_df.drop('Survived', axis=1).values.astype(np.float32)
+y = train_df['Survived'].values.astype(np.float32)
+
+# Разделение на тренировочный и валидационный наборы
+X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42)
+
+# Нормализация данных
+scaler = StandardScaler()
+X_train = scaler.fit_transform(X_train)
+X_val = scaler.transform(X_val)
+
+# Создание Dataset
+class TitanicDataset(Dataset):
+    def __init__(self, X, y):
+        self.X = torch.FloatTensor(X)
+        self.y = torch.FloatTensor(y)
+    
+    def __len__(self):
+        return len(self.X)
+    
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx]
+
+# Создание DataLoader
+batch_size = 32
+train_dataset = TitanicDataset(X_train, y_train)
+val_dataset = TitanicDataset(X_val, y_val)
+train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+val_loader = DataLoader(val_dataset, batch_size=batch_size)
+
+# Определение модели
+class NeuralNetwork(nn.Module):
+    def __init__(self, input_size):
+        super(NeuralNetwork, self).__init__()
+        self.layer1 = nn.Linear(input_size, 64)
+        self.layer2 = nn.Linear(64, 32)
+        self.output = nn.Linear(32, 1)
+        self.dropout = nn.Dropout(0.2)
+        self.relu = nn.ReLU()
+    
+    def forward(self, x):
+        x = self.relu(self.layer1(x))
+        x = self.dropout(x)
+        x = self.relu(self.layer2(x))
+        x = self.dropout(x)
+        x = torch.sigmoid(self.output(x))
+        return x
+
+# Инициализация модели
+input_size = X_train.shape[1]
+model = NeuralNetwork(input_size)
+
+# Функция потерь и оптимизатор
+criterion = nn.BCELoss()
+optimizer = optim.Adam(model.parameters(), lr=0.001)
+
+# Обучение модели
+num_epochs = 100
+best_val_loss = float('inf')
+
+for epoch in range(num_epochs):
+    model.train()
+    train_loss = 0
+    for inputs, labels in train_loader:
+        optimizer.zero_grad()
+        outputs = model(inputs).squeeze()
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
+        train_loss += loss.item()
+    
+    model.eval()
+    val_loss = 0
+    correct = 0
+    total = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader:
+            outputs = model(inputs).squeeze()
+            loss = criterion(outputs, labels)
+            val_loss += loss.item()
+            
+            predicted = (outputs > 0.5).float()
+            total += labels.size(0)
+            correct += (predicted == labels).sum().item()
+    
+    print(f'Epoch {epoch+1}/{num_epochs}')
+    print(f'Train Loss: {train_loss/len(train_loader):.4f}')
+    print(f'Val Loss: {val_loss/len(val_loader):.4f}')
+    print(f'Val Accuracy: {100*correct/total:.2f}%')
+    print('------------------------')
+    
+    if val_loss < best_val_loss:
+        best_val_loss = val_loss
+        torch.save(model.state_dict(), 'best_model.pth')
+
+# Загрузка лучшей модели
+model.load_state_dict(torch.load('best_model.pth', weights_only=True))
+
+# Предсказание на тестовых данных
+test_data = scaler.transform(test_df.values.astype(np.float32))
+test_tensor = torch.FloatTensor(test_data)
+
+model.eval()
+with torch.no_grad():
+    test_outputs = model(test_tensor).squeeze()
+    predictions = (test_outputs > 0.5).float().numpy()
+
+# Создание submission файла
+submission = pd.DataFrame({
+    'PassengerId': test_passenger_ids.values,
+    'Survived': predictions.astype(int)
+})
+
+# Проверка данных
+print("\nПервые 5 предсказаний:")
+print(submission.head())
+print(f"\nВсего записей: {len(submission)}")
+print(f"Типы данных:\n{submission.dtypes}")
+
+# Сохранение в CSV
+submission.to_csv('submission.csv', index=False, encoding='utf-8')
+print("\nФайл submission.csv успешно создан!")
